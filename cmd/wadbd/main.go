@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"wadbd/internal/config"
@@ -38,6 +40,9 @@ func main() {
 	if cmd == "daemon" || cmd == "service" {
 		if err := daemon.Run(); err != nil {
 			fmt.Fprintf(os.Stderr, "Daemon error: %v\n", err)
+			if errors.Is(err, daemon.ErrAlreadyRunning) {
+				os.Exit(3) // service.sh treats this as "nothing to restart"
+			}
 			os.Exit(1)
 		}
 		return
@@ -330,6 +335,9 @@ func ensureDaemon() {
 		}
 		cmd := exec.Command(binPath, "daemon")
 		cmd.Dir = "/"
+		// A new session keeps the daemon alive when the calling terminal goes away,
+		// which happens whenever it restarts adbd on behalf of an adb shell.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		_ = cmd.Start()
 		// Wait up to 1 second for socket
 		for i := 0; i < 10; i++ {
@@ -426,7 +434,10 @@ func printHumanStatus(data interface{}) {
 
 	cfg, _ := config.Load()
 
-	if st.Enabled {
+	if st.Enabled && !st.Listening {
+		fmt.Printf("%s => Wireless ADB is enabled, but adbd is not listening on port %d.%s\n", ColorRed, st.Port, ColorNC)
+		fmt.Printf("%s    The watchdog restarts it automatically. Log: %s%s\n", ColorYellow, config.LogFile, ColorNC)
+	} else if st.Enabled {
 		fmt.Printf("%s => Wireless ADB is enabled on port %d.%s\n", ColorGreen, st.Port, ColorNC)
 		printConnectionTargets(st.Port)
 	} else {

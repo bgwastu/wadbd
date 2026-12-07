@@ -14,6 +14,7 @@ import (
 
 const (
 	TcpStateEstablished = "01"
+	TcpStateListen      = "0A"
 	NotificationTag     = "wadbd_session"
 	NotificationID      = 2020
 )
@@ -36,6 +37,31 @@ func TuneKeepalive(idleSec, intvlSec, probes int) error {
 	_ = os.WriteFile("/proc/sys/net/ipv4/tcp_keepalive_intvl", []byte(strconv.Itoa(intvlSec)+"\n"), 0644)
 	_ = os.WriteFile("/proc/sys/net/ipv4/tcp_keepalive_probes", []byte(strconv.Itoa(probes)+"\n"), 0644)
 	return nil
+}
+
+// IsListening reports whether a TCP socket is listening on port.
+// A non-nil error means the answer is unknown.
+func IsListening(port int) (bool, error) {
+	return listeningIn(port, "/proc/net/tcp", "/proc/net/tcp6")
+}
+
+func listeningIn(port int, tables ...string) (bool, error) {
+	suffix := fmt.Sprintf(":%04X", port)
+	var readErr error
+	for _, table := range tables {
+		data, err := os.ReadFile(table)
+		if err != nil {
+			readErr = err
+			continue
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) >= 4 && fields[3] == TcpStateListen && strings.HasSuffix(fields[1], suffix) {
+				return true, nil
+			}
+		}
+	}
+	return false, readErr
 }
 
 // GetActiveSessions scans /proc/net/tcp and /proc/net/tcp6 for established connections to port.

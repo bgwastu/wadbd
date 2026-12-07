@@ -2,6 +2,7 @@ package supervisor
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"os/exec"
 	"strconv"
@@ -19,10 +20,17 @@ var (
 	supMu sync.Mutex
 )
 
+const (
+	listenTimeout = 2 * time.Second
+	minBackoff    = 15 * time.Second
+	maxBackoff    = 5 * time.Minute
+)
+
 type Status struct {
 	AdbdStatus          string        `json:"adbd_status"`
 	AdbdPid             int           `json:"adbd_pid"`
 	Port                int           `json:"port"`
+	Listening           bool          `json:"listening"`
 	Enabled             bool          `json:"enabled"`
 	BootEnabled         bool          `json:"boot_enabled"`
 	BootPort            int           `json:"boot_port"`
@@ -35,7 +43,7 @@ type Status struct {
 	UsbFunctionFSPaused bool          `json:"usb_functionfs_paused"`
 }
 
-// StartAdbd applies port, properties, and starts adbd.
+// StartAdbd applies port and properties, restarts adbd, and waits for it to listen on port.
 func StartAdbd(port int, authMode string) error {
 	supMu.Lock()
 	defer supMu.Unlock()
@@ -60,11 +68,95 @@ func StartAdbd(port int, authMode string) error {
 	// Prepare authentication mode, restart adbd once, then restore temporary properties
 	restoreAuth := prepareAuthMode(authMode)
 	restartAdbd()
+	err := waitListening(port)
 	if restoreAuth != nil {
 		restoreAuth()
 	}
 
-	return nil
+	return err
+}
+
+func waitListening(port int) error {
+	deadline := time.Now().Add(listenTimeout)
+	for {
+		listening, err := tcp.IsListening(port)
+		if err != nil || listening {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("adbd is not listening on port %d (init.svc.adbd=%q)", port, props.Get("init.svc.adbd"))
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// Problem describes why adbd cannot accept TCP connections on port, or returns "".
+func Problem(port int) string {
+	// Wait out any restart in progress so it is not mistaken for a failure.
+	supMu.Lock()
+	defer supMu.Unlock()
+	return problemLocked(port)
+}
+
+func problemLocked(port int) string {
+	listening, err := tcp.IsListening(port)
+	state := props.Get("init.svc.adbd")
+	if healthy(listening, err, state) {
+		return ""
+	}
+	return fmt.Sprintf("adbd is not listening on port %d (init.svc.adbd=%q, service.adb.tcp.port=%q)", port, state, props.Get("service.adb.tcp.port"))
+}
+
+// healthy judges adbd by its listening socket. The service state is only a
+// fallback for when the socket tables cannot be read: some ROMs cannot update
+// init.svc.adbd and leave a stale value behind.
+func healthy(listening bool, listenErr error, serviceState string) bool {
+	if listenErr != nil {
+		return serviceState == "running"
+	}
+	return listening
+}
+
+// check reads the config and adbd state together under the restart lock, so that
+// a concurrent enable or disable is never judged against stale settings.
+func check(cfgGetter func() config.Config) (config.Config, string) {
+	supMu.Lock()
+	defer supMu.Unlock()
+
+	cfg := cfgGetter()
+	if !cfg.Enabled {
+		return cfg, ""
+	}
+	problem := problemLocked(cfg.Port)
+	// Keep the port across adbd restarts that wadbd did not initiate.
+	if portStr := strconv.Itoa(cfg.Port); problem == "" && props.Get("service.adb.tcp.port") != portStr {
+		log.Printf("[watchdog] service.adb.tcp.port was changed, restoring %s", portStr)
+		_ = props.Set("service.adb.tcp.port", portStr)
+	}
+	return cfg, problem
+}
+
+// healer decides when to restart an unhealthy adbd. A single bad check is
+// ignored, and repeated restarts back off so that a port which cannot be opened
+// does not turn into a restart loop.
+type healer struct {
+	failures  int
+	backoff   time.Duration
+	notBefore time.Time
+}
+
+func (h *healer) shouldRestart(healthy bool, now time.Time) bool {
+	if healthy {
+		*h = healer{}
+		return false
+	}
+	h.failures++
+	if h.failures < 2 || now.Before(h.notBefore) {
+		return false
+	}
+	h.backoff = min(max(2*h.backoff, minBackoff), maxBackoff)
+	h.notBefore = now.Add(h.backoff)
+	return true
 }
 
 // StopAdbd disables wireless ADB and flushes firewall rules.
@@ -136,23 +228,30 @@ func prepareAuthMode(mode string) func() {
 func Watchdog(ctx context.Context, cfgGetter func() config.Config) {
 	ticker := time.NewTicker(4 * time.Second)
 	defer ticker.Stop()
+	var heal healer
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			cfg := cfgGetter()
+			// 1. Verify adbd is running and actually accepting TCP connections
+			cfg, problem := check(cfgGetter)
 			if !cfg.Enabled {
+				heal = healer{}
 				continue
 			}
-
-			// 1. Verify adbd state
-			svcState := props.Get("init.svc.adbd")
-			if svcState != "running" {
-				log.Printf("[watchdog] adbd is '%s' (expected running), reviving...", svcState)
-				_ = StartAdbd(cfg.Port, cfg.AuthMode)
-				_ = firewall.ApplyConfig(cfg.Port, cfg.Bindings)
+			if problem == "" && heal.backoff > 0 {
+				log.Printf("[watchdog] adbd is listening on port %d again", cfg.Port)
+			}
+			if heal.shouldRestart(problem == "", time.Now()) && cfgGetter().Enabled {
+				log.Printf("[watchdog] %s, restarting adbd", problem)
+				if err := StartAdbd(cfg.Port, cfg.AuthMode); err != nil {
+					log.Printf("[watchdog] restart failed: %v; retrying in %s or later", err, heal.backoff)
+				}
+				if err := firewall.ApplyConfig(cfg.Port, cfg.Bindings); err != nil {
+					log.Printf("[watchdog] firewall: %v", err)
+				}
 			}
 
 			// 2. Enforce Xiaomi HyperOS keepalive property
@@ -188,6 +287,7 @@ func QueryStatus(cfg config.Config) Status {
 	pid, _ := strconv.Atoi(pidStr)
 
 	sessions, _ := tcp.GetActiveSessions(cfg.Port)
+	listening, _ := tcp.IsListening(cfg.Port)
 	rules := firewall.GetActiveRules()
 
 	authSupported := props.FindResetprop() != ""
@@ -196,6 +296,7 @@ func QueryStatus(cfg config.Config) Status {
 		AdbdStatus:          svcState,
 		AdbdPid:             pid,
 		Port:                cfg.Port,
+		Listening:           listening,
 		Enabled:             cfg.Enabled,
 		BootEnabled:         cfg.EnableOnBoot,
 		BootPort:            cfg.Port,

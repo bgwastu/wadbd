@@ -118,7 +118,9 @@
         if (status.version) moduleVersion = String(status.version);
 
         $('adbHeading').textContent = wirelessPort ? `Wireless ADB is on` : 'Wireless ADB is off';
-        $('adbSummary').textContent = wirelessPort ? `Listening on port ${wirelessPort}.` : 'Turn it on to connect over Wi-Fi or another network.';
+        $('adbSummary').textContent = !wirelessPort ? 'Turn it on to connect over Wi-Fi or another network.'
+            : status.listening === false ? `Not listening on port ${wirelessPort}. The watchdog is retrying.`
+            : `Listening on port ${wirelessPort}.`;
         $('wirelessToggle').checked = Boolean(wirelessPort);
         if (!document.activeElement || document.activeElement !== $('portInput')) {
             $('portInput').value = wirelessPort || bootPort;
@@ -138,7 +140,7 @@
         $('keysDescription').textContent = authMode === 'open'
             ? 'Saved keys remain on the phone, but adbd does not enforce them while unauthenticated mode is active.'
             : 'SHA-256 fingerprints for authorized ADB keys.';
-        $('versionLabel').textContent = moduleVersion ? `Version ${moduleVersion}` : 'WADBD Daemon v8.0';
+        $('versionLabel').textContent = moduleVersion ? `Version ${moduleVersion}` : 'WADBD Daemon v8.1';
         $('connectionSummary').textContent = wirelessPort ? `Port ${wirelessPort}` : 'Available when Wireless ADB is on';
         setControlsEnabled(true);
         if (wirelessPort && $('connectionDetails').open) refreshConnectionCommands();

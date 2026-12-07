@@ -21,6 +21,7 @@ const (
 	SocketPath     = PersistDir + "/wadbd.sock"
 	PidFile        = PersistDir + "/wadbd.pid"
 	LogFile        = PersistDir + "/wadbd.log"
+	BootIDFile     = PersistDir + "/boot_id"
 	DefaultPort    = 5555
 )
 

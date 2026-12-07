@@ -1,13 +1,16 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strconv"
 	"sync"
 	"syscall"
@@ -26,6 +29,31 @@ var (
 	cfgMu      sync.RWMutex
 )
 
+// ErrAlreadyRunning is returned by Run when another daemon holds the lock.
+var ErrAlreadyRunning = errors.New("wadbd daemon already running")
+
+const maxLogSize = 256 << 10
+
+// openLog opens the daemon log for appending, keeping one previous file once it grows large.
+func openLog(path string) (*os.File, error) {
+	if info, err := os.Stat(path); err == nil && info.Size() > maxLogSize {
+		_ = os.Rename(path, path+".old")
+	}
+	return os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+}
+
+// firstStartThisBoot reports whether no daemon has run since the device booted,
+// and records that one now has.
+func firstStartThisBoot(bootIDPath, statePath string) bool {
+	id, err := os.ReadFile(bootIDPath)
+	if err != nil {
+		return true
+	}
+	previous, _ := os.ReadFile(statePath)
+	_ = os.WriteFile(statePath, id, 0600)
+	return !bytes.Equal(previous, id)
+}
+
 func getCfg() config.Config {
 	cfgMu.RLock()
 	defer cfgMu.RUnlock()
@@ -42,14 +70,27 @@ func updateCfg(fn func(c *config.Config)) config.Config {
 
 // Run executes the main daemon process with supervision, network monitoring, and IPC server.
 func Run() error {
-	log.Printf("[daemon] starting WADBD daemon (PID %d)...", os.Getpid())
+	// Restarting adbd can hang up the terminal that launched the daemon.
+	signal.Ignore(syscall.SIGHUP)
 
 	// 1. Acquire single-instance process lock
 	lock, err := config.AcquireLock(config.PidFile)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return ErrAlreadyRunning
+	}
 	if err != nil {
-		return fmt.Errorf("wadbd daemon already running or PID locked: %w", err)
+		return fmt.Errorf("failed to lock %s: %w", config.PidFile, err)
 	}
 	defer lock.Release()
+
+	// Log to a file: the daemon's standard streams usually go to /dev/null.
+	log.SetFlags(log.LstdFlags | log.LUTC)
+	if logFile, err := openLog(config.LogFile); err == nil {
+		defer logFile.Close()
+		log.SetOutput(logFile)
+		_ = debug.SetCrashOutput(logFile, debug.CrashOptions{})
+	}
+	log.Printf("[daemon] starting (PID %d)", os.Getpid())
 
 	// Write PID file
 	_ = os.WriteFile(config.PidFile, []byte(strconv.Itoa(os.Getpid())+"\n"), 0644)
@@ -70,14 +111,23 @@ func Run() error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// 4. If enabled or enable_on_boot, restore active state
-	if loaded.EnableOnBoot || loaded.Enabled {
-		log.Printf("[daemon] initializing wireless ADB on port %d...", loaded.Port)
-		_ = supervisor.StartAdbd(loaded.Port, loaded.AuthMode)
-		_ = firewall.ApplyConfig(loaded.Port, loaded.Bindings)
+	// 4. Restore active state. enable_on_boot only counts for the first start after
+	// a boot, so a restarted daemon does not undo a later "wadbd off".
+	firstStart := firstStartThisBoot("/proc/sys/kernel/random/boot_id", config.BootIDFile)
+	if loaded.Enabled || (loaded.EnableOnBoot && firstStart) {
 		updateCfg(func(c *config.Config) {
 			c.Enabled = true
 		})
+		// Leave a healthy adbd alone after a daemon restart so open sessions survive.
+		if firstStart || supervisor.Problem(loaded.Port) != "" {
+			log.Printf("[daemon] starting wireless ADB on port %d", loaded.Port)
+			if err := supervisor.StartAdbd(loaded.Port, loaded.AuthMode); err != nil {
+				log.Printf("[daemon] %v; the watchdog will retry", err)
+			}
+		} else {
+			log.Printf("[daemon] adbd is already listening on port %d", loaded.Port)
+		}
+		applyFirewall(loaded)
 	}
 
 	// 5. Start background supervision watchdog
@@ -87,8 +137,7 @@ func Run() error {
 	go netlink.ListenNetworkChanges(ctx, func() {
 		cfg := getCfg()
 		if cfg.Enabled {
-			log.Printf("[daemon] network link/address event detected, re-applying firewall rules...")
-			_ = firewall.ApplyConfig(cfg.Port, cfg.Bindings)
+			applyFirewall(cfg)
 		}
 	})
 
@@ -105,7 +154,7 @@ func Run() error {
 
 	// Signal handling
 	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
 		sig := <-sigCh
 		log.Printf("[daemon] received signal %v, shutting down...", sig)
@@ -127,6 +176,18 @@ func Run() error {
 		}
 		go handleClient(conn)
 	}
+}
+
+func applyFirewall(cfg config.Config) {
+	if err := firewall.ApplyConfig(cfg.Port, cfg.Bindings); err != nil {
+		log.Printf("[daemon] firewall: %v", err)
+	}
+}
+
+// startFailure is the reply when the configuration was saved but adbd did not come up.
+func startFailure(err error) ipc.Response {
+	log.Printf("[daemon] %v; the watchdog will retry", err)
+	return ipc.Response{Success: false, Error: fmt.Sprintf("%v; the watchdog will keep retrying, see %s", err, config.LogFile)}
 }
 
 func handleClient(conn net.Conn) {
@@ -174,8 +235,12 @@ func processRequest(req ipc.Request) ipc.Response {
 			c.Port = port
 		})
 
-		_ = supervisor.StartAdbd(newCfg.Port, newCfg.AuthMode)
-		_ = firewall.ApplyConfig(newCfg.Port, newCfg.Bindings)
+		log.Printf("[daemon] enable requested on port %d", newCfg.Port)
+		err := supervisor.StartAdbd(newCfg.Port, newCfg.AuthMode)
+		applyFirewall(newCfg)
+		if err != nil {
+			return startFailure(err)
+		}
 
 		return ipc.Response{
 			Success: true,
@@ -184,6 +249,7 @@ func processRequest(req ipc.Request) ipc.Response {
 		}
 
 	case "disable":
+		log.Printf("[daemon] disable requested")
 		newCfg := updateCfg(func(c *config.Config) {
 			c.Enabled = false
 		})
@@ -214,7 +280,7 @@ func processRequest(req ipc.Request) ipc.Response {
 		})
 
 		if newCfg.Enabled {
-			_ = firewall.ApplyConfig(newCfg.Port, newCfg.Bindings)
+			applyFirewall(newCfg)
 		}
 
 		return ipc.Response{
@@ -236,7 +302,7 @@ func processRequest(req ipc.Request) ipc.Response {
 		})
 
 		if newCfg.Enabled {
-			_ = firewall.ApplyConfig(newCfg.Port, newCfg.Bindings)
+			applyFirewall(newCfg)
 		}
 
 		return ipc.Response{
@@ -251,7 +317,7 @@ func processRequest(req ipc.Request) ipc.Response {
 		})
 
 		if newCfg.Enabled {
-			_ = firewall.ApplyConfig(newCfg.Port, newCfg.Bindings)
+			applyFirewall(newCfg)
 		}
 
 		return ipc.Response{
@@ -299,8 +365,11 @@ func processRequest(req ipc.Request) ipc.Response {
 		newCfg := updateCfg(func(c *config.Config) {
 			c.AuthMode = mode
 		})
+		log.Printf("[daemon] auth mode set to %s", mode)
 		if newCfg.Enabled {
-			_ = supervisor.StartAdbd(newCfg.Port, newCfg.AuthMode)
+			if err := supervisor.StartAdbd(newCfg.Port, newCfg.AuthMode); err != nil {
+				return startFailure(err)
+			}
 		}
 		msg := "ADB RSA authentication is required (secure)"
 		if mode == "open" {

@@ -1,3 +1,11 @@
+# v8.1 - Reliability
+- The watchdog now judges adbd by whether it is listening on the configured port, and restarts it with backoff when it is not. It no longer trusts init.svc.adbd, which some ROMs leave stale.
+- The boot service restarts the daemon if it exits.
+- A daemon started from a terminal or the WebUI is detached, so restarting adbd cannot hang it up.
+- A restarted daemon keeps a healthy adbd (and its sessions) and respects a manual "wadbd off".
+- The daemon writes a log to /data/adb/wadbd/wadbd.log (timestamps in UTC).
+- CLI and WebUI report when wireless ADB is enabled but nothing is listening.
+
 # v8.0 - Native Supervisor Rewrite
 - Replaced shell script architecture with high-performance native ARM64 supervisor daemon.
 - Supervised adbd lifecycle: automatically revives adbd if terminated by OS, LMK, or USB disconnects.
